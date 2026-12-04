@@ -47,10 +47,14 @@ function App() {
     formData.append('isOverlayRequired', 'false');
     formData.append('OCREngine', '2'); 
 
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 25000);
+
     try {
-      const response = await fetch('https://api8.ocr.space/parse/image', {
+      const response = await fetch('https://api.ocr.space/parse/image', {
         method: 'POST',
         body: formData,
+        signal: controller.signal,
       });
 
       if (!response.ok) throw new Error(`HTTP Error: ${response.status}`);
@@ -58,7 +62,8 @@ function App() {
       const data = await response.json();
 
       if (data.IsErroredOnProcessing) {
-        throw new Error(data.ErrorMessage ? data.ErrorMessage[0] : 'Processing error');
+        const msg = Array.isArray(data.ErrorMessage) ? data.ErrorMessage[0] : data.ErrorMessage;
+        throw new Error(msg || 'Processing error');
       }
 
       const parsedText = data.ParsedResults?.[0]?.ParsedText || '';
@@ -73,8 +78,15 @@ function App() {
       }
     } catch (err) {
       console.error('OCR Error:', err);
-      setError('Connection timed out or failed. Please try a smaller image.');
+      if (err.name === 'AbortError') {
+        setError('Connection timed out. Please try a smaller image.');
+      } else if (err instanceof TypeError) {
+        setError('Unable to reach the OCR service. Please check your connection and try again.');
+      } else {
+        setError(err.message || 'Extraction failed. Please try again.');
+      }
     } finally {
+      clearTimeout(timeoutId);
       setIsLoading(false);
     }
   };
