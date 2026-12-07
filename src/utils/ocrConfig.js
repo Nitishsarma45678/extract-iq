@@ -5,15 +5,15 @@ export const MAX_OCR_FILE_BYTES = 900 * 1024; // 900 KB safety margin under OCR.
 export const OCR_ENGINES = [
   {
     id: '2',
-    label: 'Engine 2 (Standard / Printed)',
-    shortLabel: 'Engine 2 · Printed',
+    label: 'Printed',
+    shortLabel: 'Standard',
     description: 'Best for printed text, screenshots, code, and numbers',
   },
   {
     id: '3',
-    label: 'Engine 3 (Handwriting / Complex)',
-    shortLabel: 'Engine 3 · Handwriting',
-    description: 'Best for handwriting, complex layouts, and 200+ languages',
+    label: 'Handwriting',
+    shortLabel: 'Handwriting',
+    description: 'Best for handwritten notes, complex layouts, and regional scripts',
   },
 ];
 
@@ -23,13 +23,13 @@ export const OCR_ENGINES = [
  * regional Indian codes (hin, ben, mar, tam, tel), while Engine 3 uses ISO 639-2/T codes.
  */
 export const OCR_LANGUAGES = [
-  { id: 'auto', label: 'Auto-Detect (All Languages)', e2: 'auto', e3: 'auto' },
+  { id: 'auto', label: 'Auto-Detect', e2: 'auto', e3: 'auto' },
   { id: 'eng', label: 'English', e2: 'eng', e3: 'eng' },
-  { id: 'hin', label: 'Hindi (Engine 3)', e2: null, e3: 'hin' },
-  { id: 'ben', label: 'Bengali / Assamese (Engine 3)', e2: null, e3: 'ben' },
-  { id: 'mar', label: 'Marathi (Engine 3)', e2: null, e3: 'mar' },
-  { id: 'tam', label: 'Tamil (Engine 3)', e2: null, e3: 'tam' },
-  { id: 'tel', label: 'Telugu (Engine 3)', e2: null, e3: 'tel' },
+  { id: 'hin', label: 'Hindi', e2: null, e3: 'hin' },
+  { id: 'ben', label: 'Bengali / Assamese', e2: null, e3: 'ben' },
+  { id: 'mar', label: 'Marathi', e2: null, e3: 'mar' },
+  { id: 'tam', label: 'Tamil', e2: null, e3: 'tam' },
+  { id: 'tel', label: 'Telugu', e2: null, e3: 'tel' },
   { id: 'ara', label: 'Arabic', e2: 'ara', e3: 'ara' },
   { id: 'chs', label: 'Chinese (Simplified)', e2: 'chs', e3: 'zho' },
   { id: 'cht', label: 'Chinese (Traditional)', e2: 'cht', e3: 'zho' },
@@ -44,6 +44,14 @@ export const OCR_LANGUAGES = [
   { id: 'spa', label: 'Spanish', e2: 'spa', e3: 'spa' },
   { id: 'tur', label: 'Turkish', e2: 'tur', e3: 'tur' },
 ];
+
+export function getModeLabel(engineId) {
+  return engineId === '3' ? 'Handwriting' : 'Printed';
+}
+
+export function getLanguageLabel(languageId) {
+  return OCR_LANGUAGES.find((item) => item.id === languageId)?.label || 'Auto-Detect';
+}
 
 /**
  * Resolves a compatible (engine, languageId, apiLanguage) tuple.

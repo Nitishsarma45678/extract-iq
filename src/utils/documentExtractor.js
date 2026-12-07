@@ -1,4 +1,4 @@
-import { MAX_OCR_FILE_BYTES } from './ocrConfig.js';
+import { MAX_OCR_FILE_BYTES, getModeLabel, getLanguageLabel } from './ocrConfig.js';
 import { classifyFile } from './fileClassifier.js';
 import { compressCanvasToMaxBytes } from './imageCompression.js';
 import { postToOcrSpace, runImageOcr } from './ocrClient.js';
@@ -104,7 +104,7 @@ async function extractDocx(file, { onProgress, onPreviewReady }) {
   return {
     text: cleanText,
     sourceKind: 'docx',
-    methodLabel: 'Browser DOCX parser · 0 API calls',
+    methodLabel: 'DOCX · Instant',
     compressionInfo: null,
     pageCount: 1,
     ocrPages: 0,
@@ -129,7 +129,7 @@ async function extractPlainText(file, { onProgress, onPreviewReady }) {
   return {
     text: cleanText,
     sourceKind: 'text',
-    methodLabel: 'Direct text read · 0 API calls',
+    methodLabel: 'Plain Text · Instant',
     compressionInfo: null,
     pageCount: 1,
     ocrPages: 0,
@@ -274,16 +274,16 @@ async function extractPdfHybrid(file, { engine, languageId, apiKey, onProgress, 
     }
 
     if (!combinedText.trim()) {
-      throw new Error('No readable text found in this PDF. Try switching OCR Engine to Engine 3.');
+      throw new Error('No readable text found in this PDF. Try switching Mode to Handwriting.');
     }
 
-    let methodLabel = `PDF (${totalPages} page${totalPages > 1 ? 's' : ''})`;
+    let methodLabel = `PDF · ${totalPages} page${totalPages > 1 ? 's' : ''}`;
     if (digitalPages > 0 && ocrPages === 0) {
-      methodLabel = `Digital PDF (${totalPages} page${totalPages > 1 ? 's' : ''} · 0 API calls)`;
+      methodLabel = `Digital PDF · ${totalPages} page${totalPages > 1 ? 's' : ''}`;
     } else if (digitalPages === 0 && ocrPages > 0) {
-      methodLabel = `Scanned PDF (${ocrPages} page${ocrPages > 1 ? 's' : ''} via Engine ${engine})`;
+      methodLabel = `Scanned PDF · ${ocrPages} page${ocrPages > 1 ? 's' : ''} (${getModeLabel(engine)})`;
     } else if (digitalPages > 0 && ocrPages > 0) {
-      methodLabel = `Hybrid PDF (${digitalPages} digital, ${ocrPages} OCR)`;
+      methodLabel = `Hybrid PDF · ${digitalPages} digital, ${ocrPages} scanned`;
     }
 
     return {
@@ -344,13 +344,13 @@ export async function extractTextFromFile(
   });
 
   if (!ocrResult.text) {
-    throw new Error('No readable text found. Try a clearer image or switch to Engine 3.');
+    throw new Error('No readable text found. Try a clearer image or switch to Handwriting mode.');
   }
 
   return {
     text: ocrResult.text,
     sourceKind: 'image',
-    methodLabel: `OCR Engine ${ocrResult.engine} (${ocrResult.apiLanguage})`,
+    methodLabel: `${getModeLabel(ocrResult.engine)} · ${getLanguageLabel(ocrResult.languageId)}`,
     compressionInfo: ocrResult.compressionInfo,
     pageCount: 1,
     ocrPages: 1,
