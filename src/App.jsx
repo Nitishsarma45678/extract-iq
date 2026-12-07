@@ -1,25 +1,63 @@
-import { useState, useRef, useEffect } from 'react';
+import { useState, useRef, useEffect, useCallback } from 'react';
+import {
+  OCR_ENGINES,
+  OCR_LANGUAGES,
+  resolveOcrSelection,
+  coerceLanguageForEngine,
+  formatOcrError,
+} from './utils/ocrConfig.js';
+import { SUPPORTED_FILE_ACCEPT, classifyFile } from './utils/fileClassifier.js';
+import { extractTextFromFile } from './utils/documentExtractor.js';
+
+function formatFileSize(bytes) {
+  if (!bytes || bytes <= 0) return '0 Bytes';
+  const k = 1024;
+  const sizes = ['Bytes', 'KB', 'MB', 'GB'];
+  const i = Math.floor(Math.log(bytes) / Math.log(k));
+  return `${parseFloat((bytes / Math.pow(k, i)).toFixed(2))} ${sizes[i]}`;
+}
+
+function buildClipboardFilename(file) {
+  if (file.name && file.name !== 'image.png') return file.name;
+  const ext = (file.type?.split('/')[1] || 'png').replace('jpeg', 'jpg');
+  const stamp = new Date().toTimeString().slice(0, 8).replace(/:/g, '');
+  return `clipboard-${stamp}.${ext}`;
+}
 
 function App() {
   const [isDarkMode, setIsDarkMode] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
-  const [image, setImage] = useState(null);
-  const [fileDetails, setFileDetails] = useState({ name: '', size: '' }); 
+
+  const [ocrEngine, setOcrEngine] = useState('2');
+  const [ocrLanguage, setOcrLanguage] = useState('auto');
+  const [engineHint, setEngineHint] = useState('');
+
+  const [activeFile, setActiveFile] = useState(null);
+  const [preview, setPreview] = useState(null); // { type, url, text, pageCount }
+  const [fileDetails, setFileDetails] = useState({ name: '', size: '', kind: '' });
+  const [extractionMeta, setExtractionMeta] = useState(null); // { methodLabel, compressionInfo }
+
   const [extractedText, setExtractedText] = useState('');
   const [isLoading, setIsLoading] = useState(false);
+  const [loadingStatus, setLoadingStatus] = useState('Running OCR Engine...');
   const [isCopied, setIsCopied] = useState(false);
-  const [error, setError] = useState(null); 
-  
+  const [error, setError] = useState(null);
+
   const fileInputRef = useRef(null);
   const outputRef = useRef(null);
+  const previewUrlRef = useRef(null);
+  const activeRunIdRef = useRef(0);
 
-  const formatFileSize = (bytes) => {
-    if (bytes === 0) return '0 Bytes';
-    const k = 1024;
-    const sizes = ['Bytes', 'KB', 'MB', 'GB'];
-    const i = Math.floor(Math.log(bytes) / Math.log(k));
-    return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
-  };
+  const revokePreviewUrl = useCallback(() => {
+    if (previewUrlRef.current) {
+      URL.revokeObjectURL(previewUrlRef.current);
+      previewUrlRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => revokePreviewUrl();
+  }, [revokePreviewUrl]);
 
   useEffect(() => {
     if (!isLoading && extractedText && outputRef.current && window.innerWidth < 1024) {
@@ -27,89 +65,162 @@ function App() {
     }
   }, [isLoading, extractedText]);
 
-  const processImage = async (file) => {
-    setIsLoading(true);
-    setExtractedText('');
-    setIsCopied(false);
-    setError(null); 
+  const processFile = useCallback(
+    async (file, overrideEngine = ocrEngine, overrideLanguage = ocrLanguage) => {
+      if (!file) return;
 
-    const apiKey = import.meta.env.VITE_OCR_API_KEY;
-    if (!apiKey) {
-      setError("API Configuration missing. Please check Vercel environment variables.");
-      setIsLoading(false);
-      return;
-    }
+      const runId = ++activeRunIdRef.current;
+      const kind = classifyFile(file);
 
-    const formData = new FormData();
-    formData.append('file', file);
-    formData.append('apikey', apiKey);
-    formData.append('language', 'eng');
-    formData.append('isOverlayRequired', 'false');
-    formData.append('OCREngine', '2'); 
-
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 25000);
-
-    try {
-      const response = await fetch('https://api.ocr.space/parse/image', {
-        method: 'POST',
-        body: formData,
-        signal: controller.signal,
+      revokePreviewUrl();
+      setActiveFile(file);
+      setFileDetails({
+        name: file.name || 'Untitled file',
+        size: formatFileSize(file.size),
+        kind,
       });
+      setPreview(null);
+      setExtractionMeta(null);
+      setExtractedText('');
+      setIsCopied(false);
+      setError(null);
+      setIsLoading(true);
+      setLoadingStatus('Preparing file...');
 
-      if (!response.ok) throw new Error(`HTTP Error: ${response.status}`);
+      const apiKey = import.meta.env.VITE_OCR_API_KEY;
 
-      const data = await response.json();
+      try {
+        const result = await extractTextFromFile(file, {
+          engine: overrideEngine,
+          languageId: overrideLanguage,
+          apiKey,
+          onProgress: (status) => {
+            if (activeRunIdRef.current === runId && status) {
+              setLoadingStatus(status);
+            }
+          },
+          onPreviewReady: (nextPreview) => {
+            if (activeRunIdRef.current !== runId) {
+              if (nextPreview?.previewUrl) URL.revokeObjectURL(nextPreview.previewUrl);
+              return;
+            }
+            revokePreviewUrl();
+            if (nextPreview?.previewUrl) {
+              previewUrlRef.current = nextPreview.previewUrl;
+            }
+            setPreview({
+              type: nextPreview.previewType,
+              url: nextPreview.previewUrl || null,
+              text: nextPreview.previewText || '',
+              pageCount: nextPreview.pageCount || 1,
+            });
+          },
+        });
 
-      if (data.IsErroredOnProcessing) {
-        const msg = Array.isArray(data.ErrorMessage) ? data.ErrorMessage[0] : data.ErrorMessage;
-        throw new Error(msg || 'Processing error');
+        if (activeRunIdRef.current !== runId) return;
+
+        setExtractedText(result.text);
+        setExtractionMeta({
+          methodLabel: result.methodLabel,
+          compressionInfo: result.compressionInfo,
+          pageCount: result.pageCount,
+          ocrPages: result.ocrPages,
+        });
+      } catch (err) {
+        if (activeRunIdRef.current !== runId) return;
+        console.error('Extraction Error:', err);
+        setError(formatOcrError(err));
+      } finally {
+        if (activeRunIdRef.current === runId) {
+          setIsLoading(false);
+        }
       }
+    },
+    [ocrEngine, ocrLanguage, revokePreviewUrl]
+  );
 
-      const parsedText = data.ParsedResults?.[0]?.ParsedText || '';
-      const cleanText = parsedText.trim();
+  // Global Ctrl+V clipboard paste listener for screenshots and copied files
+  useEffect(() => {
+    const handlePaste = (e) => {
+      if (isLoading) return;
+      const items = Array.from(e.clipboardData?.items || []);
+      const filesFromItems = items
+        .filter((item) => item.kind === 'file')
+        .map((item) => item.getAsFile())
+        .filter(Boolean);
 
-      const hasLetters = /[a-zA-Z]/.test(cleanText);
-      
-      if (!cleanText || (!hasLetters && cleanText.length > 0)) {
-        setError("No readable text found. Try a clearer image.");
-      } else {
-        setExtractedText(cleanText);
-      }
-    } catch (err) {
-      console.error('OCR Error:', err);
-      if (err.name === 'AbortError') {
-        setError('Connection timed out. Please try a smaller image.');
-      } else if (err instanceof TypeError) {
-        setError('Unable to reach the OCR service. Please check your connection and try again.');
-      } else {
-        setError(err.message || 'Extraction failed. Please try again.');
-      }
-    } finally {
-      clearTimeout(timeoutId);
-      setIsLoading(false);
-    }
+      const candidates =
+        filesFromItems.length > 0
+          ? filesFromItems
+          : Array.from(e.clipboardData?.files || []);
+
+      const supported = candidates.find((candidate) => classifyFile(candidate) !== 'unsupported');
+      if (!supported) return;
+
+      e.preventDefault();
+      const normalizedFile =
+        classifyFile(supported) === 'image' && (!supported.name || supported.name === 'image.png')
+          ? new File([supported], buildClipboardFilename(supported), {
+              type: supported.type || 'image/png',
+              lastModified: Date.now(),
+            })
+          : supported;
+
+      processFile(normalizedFile);
+    };
+
+    window.addEventListener('paste', handlePaste);
+    return () => window.removeEventListener('paste', handlePaste);
+  }, [isLoading, processFile]);
+
+  const handleEngineChange = (nextEngine) => {
+    const coerced = coerceLanguageForEngine(nextEngine, ocrLanguage);
+    setOcrEngine(coerced.engine);
+    setOcrLanguage(coerced.languageId);
+    setEngineHint(
+      coerced.adjustedLanguage
+        ? 'Switched language to Auto-Detect (selected language requires Engine 3).'
+        : ''
+    );
   };
 
-  const handleDragOver = (e) => { e.preventDefault(); setIsDragging(true); };
-  const handleDragLeave = () => { setIsDragging(false); };
+  const handleLanguageChange = (nextLanguageId) => {
+    const resolved = resolveOcrSelection(ocrEngine, nextLanguageId);
+    setOcrEngine(resolved.engine);
+    setOcrLanguage(resolved.languageId);
+    setEngineHint(
+      resolved.switchedEngine
+        ? 'Auto-switched to Engine 3 for this language.'
+        : ''
+    );
+  };
+
+  const handleDragOver = (e) => {
+    e.preventDefault();
+    setIsDragging(true);
+  };
+
+  const handleDragLeave = () => {
+    setIsDragging(false);
+  };
+
   const handleDrop = (e) => {
     e.preventDefault();
     setIsDragging(false);
-    const file = e.dataTransfer.files[0];
-    if (file && file.type.startsWith('image/')) {
-      setImage(URL.createObjectURL(file));
-      setFileDetails({ name: file.name, size: formatFileSize(file.size) }); 
-      processImage(file);
+    if (isLoading) return;
+    const file = e.dataTransfer?.files?.[0];
+    if (file) {
+      processFile(file);
     }
   };
 
   const handleFileChange = (e) => {
-    const file = e.target.files[0];
-    if (file && file.type.startsWith('image/')) {
-      setImage(URL.createObjectURL(file));
-      setFileDetails({ name: file.name, size: formatFileSize(file.size) }); 
-      processImage(file);
+    const file = e.target?.files?.[0];
+    if (file) {
+      processFile(file);
+    }
+    if (fileInputRef.current) {
+      fileInputRef.current.value = '';
     }
   };
 
@@ -118,137 +229,261 @@ function App() {
     try {
       await navigator.clipboard.writeText(extractedText);
       setIsCopied(true);
-      
       if (navigator.vibrate) {
         navigator.vibrate(50);
       }
-
-      setTimeout(() => setIsCopied(false), 2000); 
+      setTimeout(() => setIsCopied(false), 2000);
     } catch (err) {
       console.error('Failed to copy text:', err);
     }
   };
 
   const handleReset = () => {
-    setImage(null);
-    setFileDetails({ name: '', size: '' }); 
+    activeRunIdRef.current++;
+    revokePreviewUrl();
+    setActiveFile(null);
+    setPreview(null);
+    setFileDetails({ name: '', size: '', kind: '' });
+    setExtractionMeta(null);
     setExtractedText('');
     setIsCopied(false);
     setError(null);
-    if (fileInputRef.current) fileInputRef.current.value = ''; 
+    setIsLoading(false);
+    if (fileInputRef.current) fileInputRef.current.value = '';
     if (window.innerWidth < 1024) {
       window.scrollTo({ top: 0, behavior: 'smooth' });
     }
   };
 
+  const hasSource = Boolean(activeFile);
+  const canRerunOcr =
+    Boolean(activeFile) &&
+    !isLoading &&
+    (fileDetails.kind === 'image' || fileDetails.kind === 'pdf');
+
   return (
     <div className={isDarkMode ? 'dark' : ''}>
       <div className="flex flex-col min-h-screen bg-slate-50 dark:bg-[#0B0F19] text-slate-900 dark:text-slate-100 font-sans selection:bg-indigo-500/30 transition-colors duration-300">
-        
         <header className="border-b border-slate-200 dark:border-slate-800/60 bg-white/50 dark:bg-[#0B0F19]/50 backdrop-blur-xl sticky top-0 z-50 flex-shrink-0">
           <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between">
             <div className="flex items-center gap-2">
               <div className="w-8 h-8 rounded-lg bg-indigo-600 flex items-center justify-center shadow-lg shadow-indigo-600/20">
-                <svg className="w-5 h-5 text-white" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-8l-4-4m0 0L8 8m4-4v12"></path></svg>
+                <svg className="w-5 h-5 text-white" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-8l-4-4m0 0L8 8m4-4v12" />
+                </svg>
               </div>
-              <span className="font-bold text-lg tracking-tight">Extract<span className="text-indigo-600 dark:text-indigo-400">IQ</span></span>
+              <span className="font-bold text-lg tracking-tight">
+                Extract<span className="text-indigo-600 dark:text-indigo-400">IQ</span>
+              </span>
             </div>
-            
+
             <div className="flex items-center gap-4">
-              {image && (
-                <button 
+              {hasSource && (
+                <button
+                  type="button"
                   onClick={handleReset}
                   className="flex items-center gap-1.5 px-3 py-1.5 md:px-4 md:py-2 text-xs md:text-sm font-semibold text-white bg-red-500 hover:bg-red-600 dark:bg-red-500/20 dark:text-red-400 dark:hover:bg-red-500/30 dark:border dark:border-red-500/30 rounded-lg transition-all active:scale-95 shadow-sm"
                 >
-                  <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1-1v3M4 7h16"></path></svg>
+                  <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
+                  </svg>
                   <span className="hidden sm:inline">Clear Workspace</span>
                   <span className="sm:hidden">Clear</span>
                 </button>
               )}
-              
-              <button 
+
+              <button
+                type="button"
                 onClick={() => setIsDarkMode(!isDarkMode)}
                 className="p-2.5 rounded-xl bg-white dark:bg-[#111520] text-indigo-600 dark:text-indigo-400 border-2 border-indigo-600 dark:border-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-500/10 transition-all duration-200 active:scale-95 shadow-sm"
                 aria-label="Toggle Dark Mode"
               >
                 {isDarkMode ? (
-                  <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 3v1m0 16v1m9-9h-1M4 12H3m15.364 6.364l-.707-.707M6.343 6.343l-.707-.707m12.728 0l-.707.707M6.343 17.657l-.707.707M16 12a4 4 0 11-8 0 4 4 0 018 0z"></path></svg>
+                  <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 3v1m0 16v1m9-9h-1M4 12H3m15.364 6.364l-.707-.707M6.343 6.343l-.707-.707m12.728 0l-.707.707M6.343 17.657l-.707.707M16 12a4 4 0 11-8 0 4 4 0 018 0z" />
+                  </svg>
                 ) : (
-                  <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M20.354 15.354A9 9 0 018.646 3.646 9.003 9.003 0 0012 21a9.003 9.003 0 008.354-5.646z"></path></svg>
+                  <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M20.354 15.354A9 9 0 018.646 3.646 9.003 9.003 0 0012 21a9.003 9.003 0 008.354-5.646z" />
+                  </svg>
                 )}
               </button>
             </div>
           </div>
         </header>
 
-        <main className="flex-grow max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6 lg:py-12">
-          <div className="mb-6 lg:mb-8">
-            <h1 className="text-2xl lg:text-3xl font-bold tracking-tight mb-2">Workspace</h1>
-            <p className="text-slate-500 dark:text-slate-400 text-sm">Upload an image to securely extract its text contents.</p>
+        <main className="flex-grow max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6 lg:py-10">
+          <div className="mb-6 lg:mb-8 flex flex-col lg:flex-row lg:items-end lg:justify-between gap-4">
+            <div>
+              <h1 className="text-2xl lg:text-3xl font-bold tracking-tight mb-1.5">Workspace</h1>
+              <p className="text-slate-500 dark:text-slate-400 text-sm">
+                Upload, drag & drop, or press <kbd className="px-1.5 py-0.5 text-xs font-semibold bg-slate-200 dark:bg-slate-800 rounded">Ctrl+V</kbd> to extract text from images, PDFs, DOCX, or text files.
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2.5">
+              <div className="flex items-center gap-1.5 bg-white dark:bg-[#111520] border border-slate-200 dark:border-slate-800 rounded-xl px-3 py-1.5 shadow-sm">
+                <label htmlFor="ocr-engine-select" className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                  Engine
+                </label>
+                <select
+                  id="ocr-engine-select"
+                  value={ocrEngine}
+                  onChange={(e) => handleEngineChange(e.target.value)}
+                  disabled={isLoading}
+                  className="bg-transparent text-xs sm:text-sm font-semibold text-slate-800 dark:text-slate-200 outline-none cursor-pointer disabled:opacity-60"
+                >
+                  {OCR_ENGINES.map((eng) => (
+                    <option key={eng.id} value={eng.id} className="bg-white dark:bg-[#111520]">
+                      {eng.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="flex items-center gap-1.5 bg-white dark:bg-[#111520] border border-slate-200 dark:border-slate-800 rounded-xl px-3 py-1.5 shadow-sm">
+                <label htmlFor="ocr-language-select" className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                  Language
+                </label>
+                <select
+                  id="ocr-language-select"
+                  value={ocrLanguage}
+                  onChange={(e) => handleLanguageChange(e.target.value)}
+                  disabled={isLoading}
+                  className="bg-transparent text-xs sm:text-sm font-semibold text-slate-800 dark:text-slate-200 outline-none cursor-pointer disabled:opacity-60"
+                >
+                  {OCR_LANGUAGES.map((lang) => (
+                    <option key={lang.id} value={lang.id} className="bg-white dark:bg-[#111520]">
+                      {lang.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              {canRerunOcr && (
+                <button
+                  type="button"
+                  onClick={() => processFile(activeFile)}
+                  className="px-3 py-2 text-xs sm:text-sm font-semibold rounded-xl bg-indigo-50 dark:bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-500/30 hover:bg-indigo-100 dark:hover:bg-indigo-500/25 transition-colors cursor-pointer"
+                >
+                  Re-extract
+                </button>
+              )}
+            </div>
           </div>
 
+          {engineHint && (
+            <div className="mb-4 text-xs text-indigo-700 dark:text-indigo-300 bg-indigo-50 dark:bg-indigo-500/10 border border-indigo-200 dark:border-indigo-500/20 rounded-lg px-3 py-2">
+              {engineHint}
+            </div>
+          )}
+
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 lg:gap-8">
-            <div className={`flex flex-col bg-white dark:bg-[#111520] rounded-2xl border transition-all duration-500 overflow-hidden ${
-              image 
-                ? 'border-[#4f39f6] shadow-[0_0_20px_rgba(79,57,246,0.3)]' 
-                : 'border-[#4f39f6]/30 shadow-sm'
-            }`}>
-              
-              <div className="px-5 py-3 lg:px-6 lg:py-4 border-b border-slate-200 dark:border-slate-800/60 flex justify-between items-center bg-slate-50/50 dark:bg-transparent">
+            {/* Source Panel */}
+            <div
+              className={`flex flex-col bg-white dark:bg-[#111520] rounded-2xl border transition-all duration-500 overflow-hidden ${
+                hasSource
+                  ? 'border-[#4f39f6] shadow-[0_0_20px_rgba(79,57,246,0.3)]'
+                  : 'border-[#4f39f6]/30 shadow-sm'
+              }`}
+            >
+              <div className="px-5 py-3 lg:px-6 lg:py-4 border-b border-slate-200 dark:border-slate-800/60 flex justify-between items-center gap-2 bg-slate-50/50 dark:bg-transparent">
                 <h2 className="text-sm font-semibold text-slate-700 dark:text-slate-300 flex items-center gap-2">
                   <span className="w-2 h-2 rounded-full bg-blue-500"></span>
-                  Source Image
+                  Source Document
                 </h2>
-                
+
                 {fileDetails.name && (
-                  <div className="flex items-center gap-2 text-xs font-medium text-slate-600 dark:text-slate-400 bg-white dark:bg-[#0B0F19] border border-slate-200 dark:border-slate-700 px-2.5 py-1 rounded-md shadow-sm max-w-[60%] sm:max-w-[70%] z-10">
-                    <svg className="w-3.5 h-3.5 text-slate-400 dark:text-slate-500 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M4 16l4.586-4.586a2 2 0 012.828 0L16 16m-2-2l1.586-1.586a2 2 0 012.828 0L20 14m-6-6h.01M6 20h12a2 2 0 002-2V6a2 2 0 00-2-2H6a2 2 0 00-2 2v12a2 2 0 002 2z"></path></svg>
+                  <div className="flex items-center gap-2 text-xs font-medium text-slate-600 dark:text-slate-400 bg-white dark:bg-[#0B0F19] border border-slate-200 dark:border-slate-700 px-2.5 py-1 rounded-md shadow-sm max-w-[65%] z-10">
                     <span className="truncate">{fileDetails.name}</span>
                     <span className="text-slate-300 dark:text-slate-600 flex-shrink-0">•</span>
                     <span className="flex-shrink-0">{fileDetails.size}</span>
+                    {extractionMeta?.compressionInfo?.wasCompressed && (
+                      <>
+                        <span className="text-slate-300 dark:text-slate-600 flex-shrink-0">→</span>
+                        <span className="flex-shrink-0 text-emerald-600 dark:text-emerald-400 font-semibold">
+                          {formatFileSize(extractionMeta.compressionInfo.finalBytes)}
+                        </span>
+                      </>
+                    )}
                   </div>
                 )}
               </div>
 
               <div className="p-4 lg:p-6 flex-1 flex flex-col relative">
                 <div
-                  className={`relative flex-1 rounded-xl border-2 border-dashed flex flex-col items-center justify-center text-center cursor-pointer transition-all duration-200 min-h-[200px] lg:min-h-[300px] overflow-hidden group
+                  className={`relative flex-1 rounded-xl border-2 border-dashed flex flex-col items-center justify-center text-center cursor-pointer transition-all duration-200 min-h-[240px] lg:min-h-[340px] overflow-hidden group
                     ${isDragging ? 'border-indigo-500 bg-indigo-50/50 dark:bg-indigo-500/10' : 'border-slate-300 dark:border-slate-700 hover:border-indigo-400 dark:hover:border-indigo-500 hover:bg-slate-50 dark:hover:bg-slate-800/30'}
-                    ${image ? 'border-none p-0 bg-slate-100 dark:bg-[#0B0F19]' : ''}`}
+                    ${hasSource ? 'border-none p-0 bg-slate-100 dark:bg-[#0B0F19]' : ''}`}
                   onDragOver={handleDragOver}
                   onDragLeave={handleDragLeave}
                   onDrop={handleDrop}
-                  onClick={!image ? () => fileInputRef.current.click() : undefined}
+                  onClick={!hasSource ? () => fileInputRef.current?.click() : undefined}
                 >
-                  <input type="file" className="hidden" ref={fileInputRef} onChange={handleFileChange} accept="image/*" />
-                  
-                  {image ? (
-                    <div className="relative w-full h-full flex items-center justify-center group">
-                      <img src={image} alt="Source" className="max-h-[200px] lg:max-h-[400px] object-contain rounded-lg relative z-0" />
-                      
-                      {/* NEW: SCANNING LASER EFFECT */}
+                  <input
+                    id="source-file-input"
+                    name="source-file"
+                    type="file"
+                    className="hidden"
+                    ref={fileInputRef}
+                    onChange={handleFileChange}
+                    accept={SUPPORTED_FILE_ACCEPT}
+                  />
+
+                  {hasSource ? (
+                    <div className="relative w-full h-full flex items-center justify-center group p-2">
+                      {preview?.url ? (
+                        <div className="relative flex flex-col items-center justify-center w-full h-full">
+                          <img
+                            src={preview.url}
+                            alt="Source preview"
+                            className="max-h-[240px] lg:max-h-[400px] object-contain rounded-lg relative z-0"
+                          />
+                          {preview.type === 'pdf' && preview.pageCount > 1 && (
+                            <span className="mt-2 text-xs font-medium px-2.5 py-0.5 rounded-full bg-slate-200/90 dark:bg-slate-800 text-slate-700 dark:text-slate-300">
+                              Preview: Page 1 of {preview.pageCount}
+                            </span>
+                          )}
+                        </div>
+                      ) : (
+                        <div className="w-full h-full max-h-[360px] flex flex-col items-start text-left p-4 rounded-lg bg-white dark:bg-[#111520] border border-slate-200 dark:border-slate-800 overflow-y-auto">
+                          <div className="flex items-center gap-2 mb-2">
+                            <span className="px-2 py-0.5 text-[11px] font-bold uppercase tracking-wide rounded bg-indigo-100 dark:bg-indigo-500/20 text-indigo-700 dark:text-indigo-300">
+                              {fileDetails.kind || 'file'}
+                            </span>
+                            {preview?.pageCount > 1 && (
+                              <span className="text-xs text-slate-500 dark:text-slate-400">
+                                {preview.pageCount} pages
+                              </span>
+                            )}
+                          </div>
+                          <pre className="w-full whitespace-pre-wrap break-words font-mono text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                            {preview?.text || 'Processing document...'}
+                          </pre>
+                        </div>
+                      )}
+
                       {isLoading && (
                         <div className="absolute inset-0 z-30 pointer-events-none overflow-hidden rounded-xl bg-indigo-900/5 dark:bg-black/20 mix-blend-multiply dark:mix-blend-normal">
-                          <div 
-                            className="absolute left-0 right-0 h-[2px] bg-[#4f39f6] shadow-[0_0_15px_3px_#4f39f6]" 
+                          <div
+                            className="absolute left-0 right-0 h-[2px] bg-[#4f39f6] shadow-[0_0_15px_3px_#4f39f6]"
                             style={{ animation: 'scan 2s ease-in-out infinite' }}
                           >
-                            {/* Gradient tail for the laser */}
                             <div className="absolute top-0 left-0 right-0 h-16 bg-gradient-to-b from-[#4f39f6]/20 to-transparent"></div>
                           </div>
                         </div>
                       )}
 
                       {!isLoading && (
-                        <div 
+                        <div
                           className="absolute inset-0 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity cursor-pointer z-20 rounded-xl"
                           onClick={(e) => {
                             e.stopPropagation();
-                            fileInputRef.current.click();
+                            fileInputRef.current?.click();
                           }}
                         >
                           <span className="px-4 py-2 rounded-lg bg-white/10 text-white font-medium text-sm border border-white/20 backdrop-blur-md">
-                            Click to swap
+                            Click to swap or press Ctrl+V
                           </span>
                         </div>
                       )}
@@ -256,30 +491,47 @@ function App() {
                   ) : (
                     <div className="px-4 py-6 lg:px-6 lg:py-8 flex flex-col items-center">
                       <div className="w-10 h-10 lg:w-12 lg:h-12 rounded-full bg-indigo-50 dark:bg-indigo-500/10 flex items-center justify-center mb-3 lg:mb-4 text-indigo-600 dark:text-indigo-400 group-hover:scale-110 transition-transform">
-                        <svg className="w-5 h-5 lg:w-6 lg:h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M7 16a4 4 0 01-.88-7.903A5 5 0 1115.9 6L16 6a5 5 0 011 9.9M15 13l-3-3m0 0l-3 3m3-3v12"></path></svg>
+                        <svg className="w-5 h-5 lg:w-6 lg:h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M7 16a4 4 0 01-.88-7.903A5 5 0 1115.9 6L16 6a5 5 0 011 9.9M15 13l-3-3m0 0l-3 3m3-3v12" />
+                        </svg>
                       </div>
-                      <p className="text-slate-700 dark:text-slate-300 font-medium text-sm mb-1">Upload or drag & drop</p>
+                      <p className="text-slate-700 dark:text-slate-300 font-medium text-sm mb-1">
+                        Upload, drag & drop, or paste (Ctrl+V)
+                      </p>
+                      <p className="text-xs text-slate-400 dark:text-slate-500 max-w-xs">
+                        Images (auto-compressed &gt;900 KB) · PDF (digital & scanned) · DOCX · TXT / MD / CSV / JSON
+                      </p>
                     </div>
                   )}
                 </div>
               </div>
             </div>
 
-            <div ref={outputRef} className={`flex flex-col bg-white dark:bg-[#111520] rounded-2xl border transition-all duration-500 overflow-hidden h-full min-h-[350px] lg:min-h-[400px] scroll-mt-20 ${
-              extractedText 
-                ? 'border-[#4f39f6] shadow-[0_0_20px_rgba(79,57,246,0.3)]' 
-                : 'border-[#4f39f6]/30 shadow-sm'
-            }`}>
-              <div className="px-5 py-3 lg:px-6 lg:py-4 border-b border-slate-200 dark:border-slate-800/60 flex justify-between items-center bg-slate-50/50 dark:bg-transparent z-20">
-                <h2 className="text-sm font-semibold text-slate-700 dark:text-slate-300 flex items-center gap-2">
-                  <span className={`w-2 h-2 rounded-full ${extractedText ? 'bg-emerald-500' : 'bg-slate-300 dark:bg-slate-700'}`}></span>
-                  Output
-                </h2>
-                
+            {/* Output Panel */}
+            <div
+              ref={outputRef}
+              className={`flex flex-col bg-white dark:bg-[#111520] rounded-2xl border transition-all duration-500 overflow-hidden h-full min-h-[350px] lg:min-h-[400px] scroll-mt-20 ${
+                extractedText
+                  ? 'border-[#4f39f6] shadow-[0_0_20px_rgba(79,57,246,0.3)]'
+                  : 'border-[#4f39f6]/30 shadow-sm'
+              }`}
+            >
+              <div className="px-5 py-3 lg:px-6 lg:py-4 border-b border-slate-200 dark:border-slate-800/60 flex justify-between items-center gap-2 bg-slate-50/50 dark:bg-transparent z-20">
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className={`w-2 h-2 flex-shrink-0 rounded-full ${extractedText ? 'bg-emerald-500' : 'bg-slate-300 dark:bg-slate-700'}`}></span>
+                  <h2 className="text-sm font-semibold text-slate-700 dark:text-slate-300">Output</h2>
+                  {extractionMeta?.methodLabel && (
+                    <span className="hidden sm:inline-block truncate text-[11px] font-medium px-2 py-0.5 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400">
+                      {extractionMeta.methodLabel}
+                    </span>
+                  )}
+                </div>
+
                 <button
+                  type="button"
                   onClick={handleCopy}
                   disabled={!extractedText || isLoading}
-                  className={`flex items-center gap-2 px-3 py-1.5 lg:px-4 lg:py-2 text-xs lg:text-sm font-semibold rounded-lg transition-all active:scale-95 shadow-sm ${
+                  className={`flex items-center gap-2 px-3 py-1.5 lg:px-4 lg:py-2 text-xs lg:text-sm font-semibold rounded-lg transition-all active:scale-95 shadow-sm flex-shrink-0 ${
                     !extractedText || isLoading
                       ? 'bg-slate-100 dark:bg-slate-800 text-slate-400 dark:text-slate-500 cursor-not-allowed'
                       : isCopied
@@ -288,19 +540,30 @@ function App() {
                   }`}
                 >
                   {isCopied ? (
-                    <><svg className="w-3.5 h-3.5 lg:w-4 lg:h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M5 13l4 4L19 7"></path></svg> Copied</>
+                    <>
+                      <svg className="w-3.5 h-3.5 lg:w-4 lg:h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M5 13l4 4L19 7" />
+                      </svg>
+                      Copied
+                    </>
                   ) : (
-                    <><svg className="w-3.5 h-3.5 lg:w-4 lg:h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z"></path></svg> Copy Text</>
+                    <>
+                      <svg className="w-3.5 h-3.5 lg:w-4 lg:h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z" />
+                      </svg>
+                      Copy Text
+                    </>
                   )}
                 </button>
               </div>
 
               <div className="relative flex-1 bg-slate-50/50 dark:bg-[#0B0F19]/50 flex flex-col">
-                
                 {isLoading && (
-                  <div className="absolute inset-0 z-20 flex flex-col items-center justify-center bg-white/80 dark:bg-[#111520]/80 backdrop-blur-sm">
+                  <div className="absolute inset-0 z-20 flex flex-col items-center justify-center bg-white/80 dark:bg-[#111520]/80 backdrop-blur-sm p-4 text-center">
                     <div className="w-8 h-8 border-2 border-indigo-200 dark:border-indigo-900 border-t-indigo-600 dark:border-t-indigo-500 rounded-full animate-spin mb-4"></div>
-                    <p className="text-sm font-medium text-slate-600 dark:text-slate-400 animate-pulse">Running OCR Engine...</p>
+                    <p className="text-sm font-medium text-slate-600 dark:text-slate-400 animate-pulse">
+                      {loadingStatus}
+                    </p>
                   </div>
                 )}
 
@@ -314,9 +577,7 @@ function App() {
                       </div>
                       <div className="text-left">
                         <h3 className="text-sm font-bold text-red-900 dark:text-red-400 leading-none">Extraction Failed</h3>
-                        <p className="text-xs text-red-700 dark:text-red-500/90 mt-1.5 leading-relaxed">
-                          {error}
-                        </p>
+                        <p className="text-xs text-red-700 dark:text-red-500/90 mt-1.5 leading-relaxed">{error}</p>
                       </div>
                     </div>
                   </div>
@@ -326,24 +587,25 @@ function App() {
                   <div className="absolute inset-0 z-0 flex flex-col items-center justify-center p-6 text-center pointer-events-none">
                     <div className="relative mb-4">
                       <svg className="w-16 h-16 lg:w-20 lg:h-20 text-slate-200 dark:text-slate-800" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
-                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.5" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"></path>
+                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.5" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
                       </svg>
                       <svg className="w-8 h-8 lg:w-10 lg:h-10 text-indigo-400 dark:text-indigo-600 absolute -bottom-2 -right-2 drop-shadow-sm" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
-                        <circle cx="10" cy="10" r="6" strokeWidth="2" className="text-indigo-200 dark:text-indigo-900/50" fill="currentColor"></circle>
-                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M21 21l-6-6"></path>
+                        <circle cx="10" cy="10" r="6" strokeWidth="2" className="text-indigo-200 dark:text-indigo-900/50" fill="currentColor" />
+                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M21 21l-6-6" />
                       </svg>
                     </div>
-                    <p className="text-slate-400 dark:text-slate-600 font-medium text-sm">
-                      Awaiting extraction...
-                    </p>
+                    <p className="text-slate-400 dark:text-slate-600 font-medium text-sm">Awaiting extraction...</p>
                   </div>
                 )}
-                
+
                 <textarea
+                  id="extracted-text-output"
+                  name="extracted-text-output"
+                  aria-label="Extracted text output"
                   className="flex-1 w-full p-4 lg:p-6 bg-transparent border-none focus:ring-0 resize-none outline-none text-slate-700 dark:text-slate-300 font-mono text-sm leading-relaxed z-10 relative"
                   placeholder=""
                   value={extractedText}
-                  onChange={(e) => setExtractedText(e.target.value)} 
+                  onChange={(e) => setExtractedText(e.target.value)}
                   spellCheck="false"
                 />
               </div>
@@ -356,19 +618,19 @@ function App() {
             <p className="text-sm text-slate-500 dark:text-slate-400">
               © {new Date().getFullYear()} ExtractIQ. All rights reserved.
             </p>
-            
+
             <div className="flex items-center gap-6">
-              <a 
-                href="https://github.com" 
-                target="_blank" 
+              <a
+                href="https://github.com/Nitishsarma45678/extract-iq"
+                target="_blank"
                 rel="noreferrer"
                 className="text-sm font-medium text-slate-500 dark:text-slate-400 hover:text-[#4f39f6] dark:hover:text-[#4f39f6] transition-colors"
               >
                 GitHub
               </a>
-              <a 
-                href="#" 
-                target="_blank" 
+              <a
+                href="#"
+                target="_blank"
                 rel="noreferrer"
                 className="text-sm font-medium text-slate-500 dark:text-slate-400 hover:text-[#4f39f6] dark:hover:text-[#4f39f6] transition-colors"
               >
@@ -377,7 +639,6 @@ function App() {
             </div>
           </div>
         </footer>
-
       </div>
     </div>
   );
